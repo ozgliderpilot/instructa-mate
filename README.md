@@ -3,7 +3,7 @@
 > A grounded, citation-safe AI co-pilot for gliding instructors.
 
 ![Python](https://img.shields.io/badge/python-3.12+-blue)
-![Status](https://img.shields.io/badge/status-stage%202%20of%204%20built-orange)
+![Status](https://img.shields.io/badge/status-stages%201%E2%80%934%20%2B%20evals%20built-brightgreen)
 ![Scope](https://img.shields.io/badge/scope-proof%20of%20concept-lightgrey)
 ![License](https://img.shields.io/badge/license-MIT-green)
 
@@ -72,17 +72,16 @@ truth** that every downstream citation is audited against.
                │
                ▼
 ┌─────────────────────────────┐
-│ Stage 4 · Generation     ◐  │  Q&A: grounded answer + citations, OR refuse;
-│   refuse-or-cite contract   │  Generated Patter (grounded restyling) still open
+│ Stage 4 · Generation     ✅ │  Q&A (refuse-or-cite) + Generated Patter
+│   refuse-or-cite + patter   │  (grounded restyling) + static Unit Guide
 └─────────────────────────────┘
 ```
 
 ### Stage 1 · Ingestion — **built**
 
 A deterministic, **verbatim-preserving** parser that turns each PDF into one verified
-Markdown file per `(Source, Unit)`. No LLM rewrites the source prose. This is the only
-stage that runs today, and it's where most of the engineering went, because the PDFs fight
-back. What it does:
+Markdown file per `(Source, Unit)`. No LLM rewrites the source prose. It's where most of
+the early engineering went, because the PDFs fight back. What it does:
 
 - **Detects structure from font geometry, not text heuristics.** It reads PyMuPDF's
   `get_text("dict")` and classifies headings by size/weight/font rather than the brittle
@@ -135,17 +134,24 @@ Atlas Search index `chunks_search` (jargon-preserving `jargon_text` analyzer). S
 (vector + full-text on children, keep 70) → expand to unique **parents** → Voyage
 `rerank-2.5` on parent texts → top **P=10**.
 
-### Stage 4 · Generation — **designed**
+### Stage 4 · Generation — **built**
 
-Two grounded outputs, both under a strict **refuse-or-cite** contract:
+Two grounded outputs under a strict **refuse-or-cite** contract, plus static Unit Guide assembly:
 
-- **Q&A** — answer from retrieved chunks with citations, or emit a structured refusal.
-  Three behaviours kept distinct: *refuse* (topic absent), *correct* (false premise about
-  in-corpus content → correct it *with* a citation), *decline* (out-of-domain / real-time).
+- **Q&A (#38)** — answer from retrieved chunks with citations, or emit a structured
+  refusal (`grounded: false` + canonical string), with post-generation verification that
+  every citation maps to a retrieved parent. Three behaviours kept distinct: *refuse*
+  (topic absent), *correct* (false premise about in-corpus content → correct it *with* a
+  citation), *decline* (out-of-domain / real-time).
 - **Generated Patter** — drafts patter for exercises the manual leaves blank, as
-  **grounded restyling**: it may re-phrase and re-sequence existing grounded content but
-  introduces *no new procedural or factual claims*, is always labelled as an AI suggestion,
-  and is rendered visually distinct from Reference Patter (see ADR 0001).
+  **grounded restyling**: draws strictly from `GROUNDING_CONTENT_TYPES` (`GUIDE_SOURCES`),
+  treats `reference_patter` as style-only exemplars (never factual citation backing),
+  enforces fail-closed per-line citation verification, carries an AI-suggestion disclaimer,
+  and is rendered visually distinct from Reference Patter (see ADR 0001). Includes a
+  held-out-patter eval seam (`extract_held_out_cases` + 4-dimension rubric judge).
+- **Static Unit Guide** — deterministically assembles a print-friendly, fully-cited HTML
+  or Markdown Unit Guide from verified Markdown (`scripts/build_unit_guide.py`), keeping
+  verbatim Reference Patter and AI-drafted Generated Patter unmistakably separated.
 
 ### Stage 5 · Eval harness — **built** (#40)
 
@@ -262,7 +268,9 @@ src/instructamate/stage2_chunker.py  Markdown → ChunkRecords + Sync Plan
 src/instructamate/stage3_ingest.py   Sync Plan → Voyage embed → Atlas chunks
 src/instructamate/stage3_retrieve.py Child search → expand → parent rerank
 src/instructamate/stage4_qa.py       Refuse-or-cite Q&A over retrieved parents
-src/instructamate/stage5_eval.py     Golden-set metrics + Stage 3 ablation curve
+src/instructamate/stage4_patter.py   Grounded-restyling Generated Patter + held-out eval
+src/instructamate/unit_guide.py      Static HTML/Markdown Unit Guide assembly
+src/instructamate/stage5_eval.py     Golden/GPC metrics, ablation curve, SME sampler
 src/instructamate/data/chunks_vector.json  Vector Search index definition
 terraform/                           Atlas Flex cluster (existing project)
 corpus/                              GFA PDFs — gitignored (copyright)
@@ -277,7 +285,8 @@ parser-build.md                      stage-1 build handover
 defered-grill.md                     designed-but-unbuilt decisions (stages 2–4)
 evals/                               golden_set + GPC fixtures + refusal probes for refuse-or-cite evals
 scripts/run_self_check_qa.py         batch Pilot self_check → answer_question (resume-safe)
-scripts/run_eval_ablation.py         Stage 3 ablation curve on golden_set (#40)
+scripts/run_eval_ablation.py         Stage 3 ablation curve on golden_set / GPC (#40)
+scripts/build_unit_guide.py          Static HTML/Markdown Unit Guide builder
 ```
 
 ---
@@ -289,10 +298,12 @@ scripts/run_eval_ablation.py         Stage 3 ablation curve on golden_set (#40)
 - [x] **Stage 2 — Chunking**: chunk schema, stable IDs + content hashes, Sync Plan.
 - [x] **Stage 3 — Retrieval**: Atlas ingest; vector→expand; `$rankFusion` hybrid;
       parent `rerank-2.5` (ADR 0005).
-- [~] **Stage 4 — Generation**: refuse-or-cite Q&A (#38); Generated Patter still open.
+- [x] **Stage 4 — Generation**: refuse-or-cite Q&A (#38); Generated Patter + claim-citation
+      verification + static Unit Guide builder.
 - [x] **Eval harness (fast loop)**: `recall@k` + refusal automated; LLM-as-judge
       faithfulness/groundedness/correctness; Stage 3 ablation curve + Langfuse
-      traces (#40). SME spot-check of judge verdicts still open.
+      traces (#40); GPC unit-test loader + SME calibration sampler. SME spot-check execution
+      still open.
 
 The PoC's two success criteria: (1) citation accuracy at roughly ≥90% on an instructor
 question set, and (2) an instructor-approved, fully-cited static Unit Guide for Unit 5.
