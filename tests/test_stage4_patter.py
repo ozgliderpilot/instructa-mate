@@ -395,7 +395,8 @@ def test_generate_patter_for_exercise_uses_guide_sources_and_excludes_reference_
     ]
     collection = _RetrievingFakeCollection(child_hits=child_hits, parents=parents)
 
-    # Valid citation against grounding page 5-5 succeeds; reference_patter forwarded as style exemplar.
+    # Valid citation against grounding page 5-5 succeeds; reference_patter is
+    # filtered out at query time and NEVER auto-leaked into style_exemplars.
     ok_completer = _FixedCompleter(
         {
             "grounded": True,
@@ -415,13 +416,15 @@ def test_generate_patter_for_exercise_uses_guide_sources_and_excludes_reference_
     )
     assert ok_result.grounded is True
     assert ok_result.provenance == "generated"
-    assert "STYLE ONLY" in ok_completer.last_user
+    assert "STYLE ONLY" not in ok_completer.last_user
     vec_filter = collection.last_pipeline[0]["$rankFusion"]["input"]["pipelines"][
         "vector"
     ][0]["$vectorSearch"]["filter"]
     assert vec_filter["source"] == {"$in": ["pilot", "trainer"]}
+    assert vec_filter["content_type"] == {"$in": sorted(GROUNDING_CONTENT_TYPES)}
+    assert "reference_patter" not in vec_filter["content_type"]["$in"]
 
-    # Attempting to cite the retrieved reference_patter page 5-6 fails closed.
+    # Attempting to cite the reference_patter page 5-6 fails closed.
     bad_completer = _FixedCompleter(
         {
             "grounded": True,
@@ -441,8 +444,17 @@ def test_generate_patter_for_exercise_uses_guide_sources_and_excludes_reference_
     )
     assert bad_result.grounded is False
 
-    # Explicit empty style_exemplars=() suppresses retrieved exemplars.
-    no_exemplar_completer = _FixedCompleter(
+    # Explicit style_exemplars from another exercise are labelled STYLE ONLY.
+    other_exemplar = ParentHit(
+        id="trainer:6:flight-exercises:further-effect:suggested-patter",
+        source="trainer",
+        unit="6",
+        pages=("6-6",),
+        heading_path=("FLIGHT EXERCISES", "Further Effect", "Suggested Patter"),
+        text="SEE the nose yaw as we roll.",
+        content_type="reference_patter",
+    )
+    ex_completer = _FixedCompleter(
         {
             "grounded": True,
             "lines": [
@@ -453,15 +465,86 @@ def test_generate_patter_for_exercise_uses_guide_sources_and_excludes_reference_
             ],
         }
     )
-    no_ex_result = generate_patter_for_exercise(
+    ex_result = generate_patter_for_exercise(
         "Elevator",
         collection,
         embedder=_FakeQueryEmbedder(),
-        completer=no_exemplar_completer,
-        style_exemplars=(),
+        completer=ex_completer,
+        style_exemplars=(other_exemplar,),
     )
-    assert no_ex_result.grounded is True
-    assert "STYLE ONLY" not in no_exemplar_completer.last_user
+    assert ex_result.grounded is True
+    assert "STYLE ONLY" in ex_completer.last_user
+    assert "SEE the nose yaw" in ex_completer.last_user
+
+
+def test_generate_patter_for_exercise_empty_query_skips_retrieval_and_llm():
+    class _ForbiddenEmbedder:
+        def embed_query(self, text: str) -> list[float]:
+            raise AssertionError(f"embedder must not be called on empty query: {text!r}")
+
+    class _ForbiddenCompleter:
+        def complete(self, system: str, user: str) -> str:
+            raise AssertionError(f"completer must not be called on empty query: {user!r}")
+
+    collection = _RetrievingFakeCollection(child_hits=[], parents={})
+    result = generate_patter_for_exercise(
+        "   ",
+        collection,
+        embedder=_ForbiddenEmbedder(),
+        completer=_ForbiddenCompleter(),
+    )
+    assert result.grounded is False
+    assert collection.last_pipeline == []
+
+
+def test_held_out_cases_and_judge_support_option_b_cross_unit_grounding():
+    pilot_u5 = UNIT_05_TRAINER_MD.parents[1] / "pilot" / "unit-05.md"
+    cases = extract_held_out_cases(UNIT_05_TRAINER_MD, related_md_paths=[pilot_u5])
+    assert len(cases) == 3
+    sources_in_grounding = {p.source for p in cases[0].grounding_parents}
+    assert sources_in_grounding == {"trainer", "pilot"}
+    assert all(p.content_type != "reference_patter" for p in cases[0].grounding_parents)
+
+    extra_parent = ParentHit(
+        id="trainer:1:key-messages",
+        source="trainer",
+        unit="1",
+        pages=("1-2",),
+        heading_path=("KEY MESSAGES",),
+        text="Always maintain an effective lookout scan before manoeuvring.",
+        content_type="key_messages",
+    )
+    generated = GeneratedPatterResult(
+        grounded=True,
+        provenance="generated",
+        disclaimer=AI_PATTER_DISCLAIMER,
+        exercise="Elevator",
+        lines=(
+            PatterLine(
+                text="Scan the horizon ahead before pitching.",
+                citations=(Citation("trainer", "1", 2),),
+            ),
+        ),
+        citations=(Citation("trainer", "1", 2),),
+    )
+    judge_completer = _FixedCompleter(
+        {
+            "coverage": 4,
+            "pedagogy_order": 5,
+            "style_match": 4,
+            "factual_grounding": 5,
+            "overall_pass": True,
+            "rationale": "Cross-unit lookout citation is supported.",
+        }
+    )
+    verdict = judge_held_out_patter(
+        cases[0],
+        generated,
+        judge_completer,
+        extra_grounding_parents=(extra_parent,),
+    )
+    assert verdict.overall_pass is True
+    assert "trainer:1:key-messages" in judge_completer.last_user
 
 
 def test_extract_held_out_cases_on_real_unit_05_trainer_markdown():

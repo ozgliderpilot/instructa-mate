@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import json
 import random
+import re
 from collections import defaultdict
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -56,6 +57,7 @@ __all__ = [
     "JudgeVerdict",
     "LangfuseTracer",
     "NullTracer",
+    "format_eval_question",
     "judge_answer_correctness",
     "judge_citation_faithfulness",
     "judge_groundedness",
@@ -113,7 +115,7 @@ Respond with a single JSON object and nothing else:
 
 @dataclass(frozen=True)
 class EvalItem:
-    """One golden-set item with normalized citation units."""
+    """One golden-set or GPC unit-test item with normalized citation units."""
 
     id: str
     question: str
@@ -124,6 +126,15 @@ class EvalItem:
     content_type: str
     difficulty: str
     verified_absent_terms: tuple[str, ...]
+    choices: tuple[str, ...] = ()
+
+
+def format_eval_question(item: EvalItem) -> str:
+    """Format an eval item's question for Q&A / judging, appending MCQ choices if present."""
+    if not item.choices:
+        return item.question
+    options = "\n".join(f"- {choice}" for choice in item.choices)
+    return f"{item.question}\n\nChoices:\n{options}"
 
 
 @dataclass(frozen=True)
@@ -169,6 +180,9 @@ class ItemEvalResult:
     faithful: bool | None
     grounded: bool | None
     correct: bool | None
+    faithfulness_rationale: str | None = None
+    groundedness_rationale: str | None = None
+    correctness_rationale: str | None = None
 
 
 class Judge(Protocol):
@@ -314,17 +328,27 @@ def load_golden_set(path: Path | None = None) -> list[EvalItem]:
     return [_parse_eval_item(item) for item in raw_items]
 
 
+_GPC_FILE_KEY = re.compile(r"gpc_unit_tests_unit(\d+)([a-zA-Z]*)\.json$")
+
+
+def _gpc_file_sort_key(path: Path) -> tuple[int, int, str, str]:
+    match = _GPC_FILE_KEY.match(path.name)
+    if match is not None:
+        return (0, int(match.group(1)), match.group(2).lower(), path.name)
+    return (1, 0, "", path.name)
+
+
 def load_gpc_unit_tests(evals_dir: Path | str | None = None) -> list[EvalItem]:
-    """Load all ``gpc_unit_tests_*.json`` fixtures in deterministic sorted order.
+    """Load all ``gpc_unit_tests_*.json`` fixtures in deterministic natural unit order.
 
     Defaults to the directory containing :data:`DEFAULT_GOLDEN_SET`. Normalizes
     items into :class:`EvalItem` using the same citation normalization logic as
-    :func:`load_golden_set`.
+    :func:`load_golden_set` and preserves multiple-choice ``choices``.
     """
     directory = DEFAULT_GOLDEN_SET.parent if evals_dir is None else Path(evals_dir)
     if not directory.is_dir():
         raise FileNotFoundError(f"evals directory not found: {directory}")
-    files = sorted(directory.glob("gpc_unit_tests_*.json"), key=lambda p: p.name)
+    files = sorted(directory.glob("gpc_unit_tests_*.json"), key=_gpc_file_sort_key)
     items: list[EvalItem] = []
     for file_path in files:
         payload = json.loads(file_path.read_text(encoding="utf-8"))
@@ -354,41 +378,29 @@ def retrieve_for_step(
     ``sources`` is forwarded to :func:`retrieve_parents` (``None`` = whole corpus).
     """
     if step == "vector":
-        return retrieve_parents(
-            query,
-            collection,
-            embedder,
-            n=n,
-            p=p,
-            fusion="vector",
-            reranker=None,
-            sources=sources,
-        )
-    if step == "hybrid":
-        return retrieve_parents(
-            query,
-            collection,
-            embedder,
-            n=n,
-            p=p,
-            fusion="hybrid",
-            reranker=None,
-            sources=sources,
-        )
-    if step == "hybrid_rerank":
+        fusion: Literal["vector", "hybrid"] = "vector"
+        active_reranker: ParentReranker | None = None
+    elif step == "hybrid":
+        fusion = "hybrid"
+        active_reranker = None
+    elif step == "hybrid_rerank":
         if reranker is None:
             raise ValueError("hybrid_rerank step requires a reranker")
-        return retrieve_parents(
-            query,
-            collection,
-            embedder,
-            n=n,
-            p=p,
-            fusion="hybrid",
-            reranker=reranker,
-            sources=sources,
-        )
-    raise ValueError(f"unknown ablation step: {step!r}")
+        fusion = "hybrid"
+        active_reranker = reranker
+    else:
+        raise ValueError(f"unknown ablation step: {step!r}")
+
+    return retrieve_parents(
+        query,
+        collection,
+        embedder,
+        n=n,
+        p=p,
+        fusion=fusion,
+        reranker=active_reranker,
+        sources=sources,
+    )
 
 
 def judge_citation_faithfulness(
@@ -526,16 +538,20 @@ def _score_step(
             recall = recall_at_k(parents, item.citations, k=k)
             recalls.append(recall)
 
+        qa_question = format_eval_question(item)
         refusal_ok: bool | None = None
         result: QaResult | None = None
         if completer is not None:
-            result = answer_from_parents(item.question, parents, completer)
+            result = answer_from_parents(qa_question, parents, completer)
             refusal_ok = score_refusal(result, item.expected_behavior)
             refusal_hits.append(1.0 if refusal_ok else 0.0)
 
         faithful: bool | None = None
         grounded: bool | None = None
         correct: bool | None = None
+        faith_rationale: str | None = None
+        ground_rationale: str | None = None
+        correct_rationale: str | None = None
         if (
             judge is not None
             and result is not None
@@ -543,20 +559,20 @@ def _score_step(
             and item.expected_behavior == "answer"
         ):
             faith_verdict = judge_citation_faithfulness(
-                item.question,
+                qa_question,
                 result.answer,
                 result.citations,
                 parents,
                 judge,
             )
             ground_verdict = judge_groundedness(
-                item.question,
+                qa_question,
                 result.answer,
                 parents,
                 judge,
             )
             correct_verdict = judge_answer_correctness(
-                item.question,
+                qa_question,
                 result.answer,
                 item.expected_answer,
                 judge,
@@ -564,6 +580,9 @@ def _score_step(
             faithful = faith_verdict.faithful
             grounded = ground_verdict.grounded
             correct = correct_verdict.correct
+            faith_rationale = faith_verdict.rationale
+            ground_rationale = ground_verdict.rationale
+            correct_rationale = correct_verdict.rationale
             faithful_hits.append(1.0 if faithful else 0.0)
             grounded_hits.append(1.0 if grounded else 0.0)
             correct_hits.append(1.0 if correct else 0.0)
@@ -590,6 +609,9 @@ def _score_step(
                     faithful=faithful,
                     grounded=grounded,
                     correct=correct,
+                    faithfulness_rationale=faith_rationale,
+                    groundedness_rationale=ground_rationale,
+                    correctness_rationale=correct_rationale,
                 )
             )
 
@@ -694,20 +716,52 @@ def render_sme_worksheet_markdown(rows: Sequence[ItemEvalResult]) -> str:
                     f"**Expected behavior:** `{row.item.expected_behavior}` | "
                     f"**Difficulty:** `{row.item.difficulty}`"
                 ),
-                f"- **Question:** {row.item.question}",
-                f"- **Expected answer:** {row.item.expected_answer or '(none)'}",
+                f"- **Question:** {_indent_multiline(row.item.question)}",
+            ]
+        )
+        if row.item.choices:
+            choices_str = "; ".join(row.item.choices)
+            lines.append(f"- **Choices:** {_indent_multiline(choices_str)}")
+        lines.extend(
+            [
+                f"- **Expected answer:** {_indent_multiline(row.item.expected_answer or '(none)')}",
                 f"- **Gold citations:** {gold_cites}",
-                f"- **Candidate answer:** {candidate_answer}",
+                f"- **Candidate answer:** {_indent_multiline(candidate_answer)}",
                 f"- **Cited locations:** {cited_locations}",
                 f"- **Verdicts:** {verdicts}",
+            ]
+        )
+        rationale_lines = _format_judge_rationales(row)
+        if rationale_lines:
+            lines.append("- **Judge rationales:**")
+            lines.extend(rationale_lines)
+        lines.extend(
+            [
                 "",
                 "- [ ] Agree with judge",
                 "- [ ] Disagree — note:",
+                "- **SME correctness rating:** [ ] Correct  [ ] Partial  [ ] Incorrect",
                 "",
             ]
         )
 
     return "\n".join(lines).rstrip() + "\n"
+
+
+def _indent_multiline(text: str) -> str:
+    return "\n  ".join(text.splitlines()) if "\n" in text else text
+
+
+def _format_judge_rationales(row: ItemEvalResult) -> list[str]:
+    entries: list[str] = []
+    for label, text in (
+        ("faithfulness", row.faithfulness_rationale),
+        ("groundedness", row.groundedness_rationale),
+        ("correctness", row.correctness_rationale),
+    ):
+        if text:
+            entries.append(f"  - *{label}:* {_indent_multiline(text)}")
+    return entries
 
 
 def _has_eval_failure(row: ItemEvalResult) -> bool:
@@ -852,11 +906,19 @@ def _parse_json_object(raw: str) -> dict[str, Any] | None:
     return data if isinstance(data, dict) else None
 
 
+_VALID_EXPECTED_BEHAVIORS = frozenset({"answer", "refuse"})
+
+
 def _parse_eval_item(raw: Any) -> EvalItem:
     if not isinstance(raw, dict):
         raise ValueError("eval item must be an object")
     if "id" not in raw or "question" not in raw:
         raise ValueError("eval item requires 'id' and 'question'")
+    expected_behavior = str(raw.get("expected_behavior") or "answer")
+    if expected_behavior not in _VALID_EXPECTED_BEHAVIORS:
+        raise ValueError(
+            f"item {raw.get('id')!r} has invalid expected_behavior: {expected_behavior!r}"
+        )
     citations_raw = raw.get("citations")
     if citations_raw is None:
         citations_raw = []
@@ -866,17 +928,21 @@ def _parse_eval_item(raw: Any) -> EvalItem:
     terms = raw.get("verified_absent_terms") or []
     if not isinstance(terms, list):
         raise ValueError(f"item {raw.get('id')!r} verified_absent_terms must be a list")
+    choices_raw = raw.get("choices") or []
+    if not isinstance(choices_raw, list):
+        raise ValueError(f"item {raw.get('id')!r} choices must be a list")
     expected_answer_raw = raw.get("expected_answer")
     return EvalItem(
         id=str(raw["id"]),
         question=str(raw["question"]),
-        expected_behavior=str(raw.get("expected_behavior") or "answer"),
+        expected_behavior=expected_behavior,
         expected_answer="" if expected_answer_raw is None else str(expected_answer_raw),
         citations=citations,
         category=str(raw.get("category") or "general"),
         content_type=str(raw.get("content_type") or "general"),
         difficulty=str(raw.get("difficulty") or "unknown"),
         verified_absent_terms=tuple(str(t) for t in terms),
+        choices=tuple(str(c) for c in choices_raw),
     )
 
 

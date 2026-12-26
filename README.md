@@ -140,9 +140,9 @@ Two grounded outputs under a strict **refuse-or-cite** contract, plus static Uni
 
 - **Q&A (#38)** — answer from retrieved chunks with citations, or emit a structured
   refusal (`grounded: false` + canonical string), with post-generation verification that
-  every citation maps to a retrieved parent. Three behaviours kept distinct: *refuse*
-  (topic absent), *correct* (false premise about in-corpus content → correct it *with* a
-  citation), *decline* (out-of-domain / real-time).
+  every citation maps to a retrieved parent. *(For the PoC, absent-topic refusal and
+  out-of-domain decline share the single `grounded: false` refusal signal; false-premise
+  correction is deferred post-PoC.)*
 - **Generated Patter** — drafts patter for exercises the manual leaves blank, as
   **grounded restyling**: draws strictly from `GROUNDING_CONTENT_TYPES` (`GUIDE_SOURCES`),
   treats `reference_patter` as style-only exemplars (never factual citation backing),
@@ -256,7 +256,7 @@ print(result.grounded, result.answer, result.citations)
 ```
 
 `render_unit_markdown` is the single seam; `write_unit_markdown` and `write_corpus` are
-thin batch wrappers. There is no CLI yet.
+thin batch wrappers. There is no packaged CLI yet; standalone scripts live under `scripts/`.
 
 ---
 

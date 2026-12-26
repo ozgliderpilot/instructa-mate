@@ -735,6 +735,146 @@ def test_render_sme_worksheet_markdown_contains_all_required_fields() -> None:
     assert "(no Q&A)" in md
     assert "- [ ] Agree with judge" in md
     assert "- [ ] Disagree — note:" in md
+    assert "**SME correctness rating:**" in md
+
+
+def test_load_gpc_unit_tests_natural_sort_and_preserves_mcq_choices() -> None:
+    items = load_gpc_unit_tests()
+    # Natural numeric unit order: unit 1 comes before unit 2, which comes before unit 10.
+    unit_order: list[str] = []
+    for item in items:
+        prefix = item.id.split("-")[1]  # e.g. u1, u2, u10
+        if not unit_order or unit_order[-1] != prefix:
+            unit_order.append(prefix)
+    assert unit_order.index("u1") < unit_order.index("u2") < unit_order.index("u10")
+
+    u1_04 = next(item for item in items if item.id == "gpc-u1-04")
+    assert len(u1_04.choices) >= 3
+    assert any("Ventilation" in c for c in u1_04.choices)
+
+
+def test_format_eval_question_and_mcq_ablation_keeps_retrieval_query_clean() -> None:
+    from instructamate.stage5_eval import format_eval_question
+
+    mcq_item = EvalItem(
+        id="gpc-u1-04",
+        question="Which of the following is NOT listed as a factor restricting vision?",
+        expected_behavior="answer",
+        expected_answer="Ventilation air-flow noise.",
+        citations=(Citation("pilot", "1", 3),),
+        category="vision",
+        content_type="theory",
+        difficulty="easy",
+        verified_absent_terms=(),
+        choices=("Dirty canopy.", "Ventilation air-flow noise.", "Glare."),
+    )
+    formatted = format_eval_question(mcq_item)
+    assert "Choices:" in formatted
+    assert "- Ventilation air-flow noise." in formatted
+
+    recorded_embed_queries: list[str] = []
+    recorded_qa_prompts: list[str] = []
+
+    class _RecordingEmbedder:
+        def embed_query(self, text: str) -> list[float]:
+            recorded_embed_queries.append(text)
+            return [0.1, 0.2, 0.3]
+
+    class _RecordingCompleter:
+        def complete(self, system: str, user: str) -> str:
+            del system
+            recorded_qa_prompts.append(user)
+            return json.dumps(
+                {
+                    "grounded": True,
+                    "answer": "Ventilation air-flow noise.",
+                    "citations": [{"source": "pilot", "unit": "1", "page": 3}],
+                }
+            )
+
+    class _RecordingJudge:
+        def judge(self, system: str, user: str) -> str:
+            del user
+            if "expected answer" in system.lower() or "gold answer" in system.lower():
+                return json.dumps({"correct": True, "rationale": "Matches MCQ option."})
+            return json.dumps(
+                {"faithful": True, "grounded": True, "rationale": "Cited page supports claim."}
+            )
+
+    parent_doc = {
+        "_id": "pilot:1:vision",
+        "kind": "parent",
+        "source": "pilot",
+        "unit": "1",
+        "pages": ["1-3"],
+        "heading_path": ["VISION"],
+        "text": "Dirty canopy and glare restrict vision.",
+        "content_type": "theory",
+    }
+    collection = _CapturingCollection(
+        child_hits=[{"_id": "pilot:1:vision:c1", "parent_id": "pilot:1:vision"}],
+        parents={"pilot:1:vision": parent_doc},
+    )
+    rows: list[ItemEvalResult] = []
+    run_ablation_curve(
+        [mcq_item],
+        collection,
+        embedder=_RecordingEmbedder(),
+        completer=_RecordingCompleter(),
+        judge=_RecordingJudge(),
+        reranker=_IdentityReranker(),
+        on_item=rows.append,
+    )
+
+    # Retrieval uses clean stem (no distractor words); Q&A receives choices.
+    assert recorded_embed_queries == [mcq_item.question] * 3
+    assert all("Ventilation air-flow noise." in p for p in recorded_qa_prompts)
+    assert len(rows) == 3
+    assert rows[0].faithfulness_rationale == "Cited page supports claim."
+    assert rows[0].correctness_rationale == "Matches MCQ option."
+
+    worksheet = render_sme_worksheet_markdown(rows[:1])
+    assert "**Choices:**" in worksheet
+    assert "**Judge rationales:**" in worksheet
+    assert "Matches MCQ option." in worksheet
+
+
+def test_parse_eval_item_rejects_invalid_expected_behavior(tmp_path: Path) -> None:
+    bad = tmp_path / "golden.json"
+    bad.write_text(
+        json.dumps(
+            {
+                "items": [
+                    {
+                        "id": "bad-1",
+                        "question": "Q?",
+                        "expected_behavior": "typo_behavior",
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="invalid expected_behavior"):
+        load_golden_set(bad)
+
+
+def test_run_eval_ablation_cli_validates_sme_fraction_before_api_calls(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import importlib.util
+    import sys
+
+    script_path = Path(__file__).resolve().parents[1] / "scripts" / "run_eval_ablation.py"
+    spec = importlib.util.spec_from_file_location("run_eval_ablation_cli", script_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    monkeypatch.setattr(sys, "argv", ["run_eval_ablation.py", "--sme-fraction", "20"])
+    monkeypatch.delenv("MONGODB_URI", raising=False)
+    monkeypatch.delenv("VOYAGE_API_KEY", raising=False)
+    assert mod.main() == 2
 
 
 class _FakeQueryEmbedder:

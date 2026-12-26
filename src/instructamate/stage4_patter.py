@@ -245,16 +245,20 @@ def generate_patter_for_exercise(
     fusion: Literal["vector", "hybrid"] = "hybrid",
     reranker: ParentReranker | None = None,
     sources: Sequence[str] = GUIDE_SOURCES,
-    style_exemplars: Sequence[ParentHit] | None = None,
+    style_exemplars: Sequence[ParentHit] = (),
 ) -> GeneratedPatterResult:
     """Retrieve guide parents for ``exercise`` then generate grounded patter.
 
     Defaults ``sources`` to :data:`GUIDE_SOURCES` (Pilot + Trainer guides) per
-    ADR 0001 Option B. Any ``reference_patter`` parents returned by retrieval are
-    excluded from factual grounding; when ``style_exemplars`` is ``None`` they
-    are forwarded as style-only exemplars, whereas an explicit sequence (including
-    ``()``) overrides them.
+    ADR 0001 Option B and filters retrieval strictly to
+    :data:`GROUNDING_CONTENT_TYPES` at query time so ``reference_patter`` never
+    consumes top-``p`` grounding slots or leaks the target exercise's own
+    Reference Patter into generation. Pass explicit ``style_exemplars`` from
+    other exercises when style guidance is desired.
     """
+    if not exercise.strip():
+        return _ungrounded(exercise)
+
     retrieved = retrieve_parents(
         exercise,
         collection,
@@ -264,41 +268,50 @@ def generate_patter_for_exercise(
         fusion=fusion,
         reranker=reranker,
         sources=sources,
+        content_types=sorted(GROUNDING_CONTENT_TYPES),
     )
     grounding = [
         hit for hit in retrieved if hit.content_type in GROUNDING_CONTENT_TYPES
     ]
-    if style_exemplars is None:
-        exemplars: Sequence[ParentHit] = [
-            hit for hit in retrieved if hit.content_type == "reference_patter"
-        ]
-    else:
-        exemplars = style_exemplars
     return generate_patter_from_parents(
         exercise,
         grounding,
         completer,
-        style_exemplars=exemplars,
+        style_exemplars=style_exemplars,
     )
 
 
-def extract_held_out_cases(md_path: Path | str) -> list[HeldOutPatterCase]:
-    """Extract held-out Reference Patter eval cases from one verified unit Markdown.
+def extract_held_out_cases(
+    md_path: Path | str,
+    *,
+    related_md_paths: Sequence[Path | str] = (),
+) -> list[HeldOutPatterCase]:
+    """Extract held-out Reference Patter eval cases from verified unit Markdown.
 
-    Parses ``md_path`` via :func:`~instructamate.stage2_chunker.chunk_unit_markdown`,
-    finds every parent chunk with ``content_type == "reference_patter"``, and pairs
-    each with the unit's grounding parent chunks (primary chunks with ALL
-    ``reference_patter`` chunks stripped).
+    Parses ``md_path`` (plus any optional ``related_md_paths`` for Option B
+    cross-unit grounding, e.g. matching Pilot Guide or prerequisite units) via
+    :func:`~instructamate.stage2_chunker.chunk_unit_markdown`, finds every
+    parent chunk in ``md_path`` with ``content_type == "reference_patter"``,
+    and pairs each with the grounding parent chunks (all ``reference_patter``
+    and secondary chunks stripped).
     """
     md_text = Path(md_path).read_text(encoding="utf-8")
     records = chunk_unit_markdown(md_text)
 
     parent_records = [r for r in records if r.kind == "parent"]
-    grounding_parents = tuple(
+    grounding_list = [
         _record_to_parent_hit(r)
         for r in parent_records
         if r.content_type in GROUNDING_CONTENT_TYPES
-    )
+    ]
+    for extra_path in related_md_paths:
+        extra_records = chunk_unit_markdown(Path(extra_path).read_text(encoding="utf-8"))
+        grounding_list.extend(
+            _record_to_parent_hit(r)
+            for r in extra_records
+            if r.kind == "parent" and r.content_type in GROUNDING_CONTENT_TYPES
+        )
+    grounding_parents = tuple(grounding_list)
 
     cases: list[HeldOutPatterCase] = []
     for record in parent_records:
@@ -321,18 +334,23 @@ def judge_held_out_patter(
     case: HeldOutPatterCase,
     generated: GeneratedPatterResult,
     completer: Completer,
+    *,
+    extra_grounding_parents: Sequence[ParentHit] = (),
 ) -> PatterEvalVerdict:
     """Score ``generated`` patter against a held-out Reference Patter ``case``.
 
-    Fails closed (all scores ``0``, ``overall_pass=False``) when ``generated`` is
-    ungrounded/empty or when the judge emits malformed or out-of-range JSON.
+    ``extra_grounding_parents`` lets callers supply Option B cross-unit parents
+    that backed ``generated`` so valid cross-unit citations are visible to the
+    judge. Fails closed (all scores ``0``, ``overall_pass=False``) when
+    ``generated`` is ungrounded/empty or when the judge emits malformed or
+    out-of-range JSON.
     """
     if not generated.grounded or not generated.lines:
         return _failed_verdict("generated patter is ungrounded or empty")
 
     raw = completer.complete(
         _JUDGE_SYSTEM_PROMPT,
-        _judge_user_prompt(case, generated),
+        _judge_user_prompt(case, generated, extra_grounding_parents),
     )
     return _parse_eval_verdict(raw)
 
@@ -429,6 +447,7 @@ def _format_style_exemplar(index: int, exemplar: ParentHit) -> str:
 def _judge_user_prompt(
     case: HeldOutPatterCase,
     generated: GeneratedPatterResult,
+    extra_grounding_parents: Sequence[ParentHit] = (),
 ) -> str:
     ref_pages = ", ".join(case.reference_pages) if case.reference_pages else "(none)"
     generated_lines = "\n".join(
@@ -437,9 +456,19 @@ def _judge_user_prompt(
         + "]"
         for line in generated.lines
     )
+    seen_ids: set[str] = set()
+    all_grounding: list[ParentHit] = []
+    for parent in (*case.grounding_parents, *extra_grounding_parents):
+        if parent.content_type not in GROUNDING_CONTENT_TYPES:
+            continue
+        if parent.id in seen_ids:
+            continue
+        seen_ids.add(parent.id)
+        all_grounding.append(parent)
+
     grounding_blocks = [
         _format_grounding_parent(i, parent)
-        for i, parent in enumerate(case.grounding_parents, start=1)
+        for i, parent in enumerate(all_grounding, start=1)
     ]
     grounding_text = "\n\n".join(grounding_blocks) if grounding_blocks else "(none)"
     return (

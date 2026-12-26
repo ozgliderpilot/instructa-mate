@@ -120,6 +120,9 @@ def _serialize_item_result(row: ItemEvalResult) -> dict[str, Any]:
         "faithful": row.faithful,
         "grounded": row.grounded,
         "correct": row.correct,
+        "faithfulness_rationale": row.faithfulness_rationale,
+        "groundedness_rationale": row.groundedness_rationale,
+        "correctness_rationale": row.correctness_rationale,
     }
 
 
@@ -184,6 +187,12 @@ def main() -> int:
         help="Fraction of items to sample for SME review (default: 0.2)",
     )
     args = parser.parse_args()
+    if not (0.0 < args.sme_fraction <= 1.0):
+        print(
+            f"--sme-fraction must be in (0.0, 1.0], got {args.sme_fraction!r}",
+            file=sys.stderr,
+        )
+        return 2
     _load_dotenv()
 
     if not os.environ.get("MONGODB_URI") or not os.environ.get("VOYAGE_API_KEY"):

@@ -404,3 +404,155 @@ def test_cli_builds_html_and_markdown_to_out_file(tmp_path: Path):
     md_text = md_out.read_text(encoding="utf-8")
     assert "# Unit 5 — Primary Effects of Controls" in md_text
     assert REFERENCE_PATTER_BADGE in md_text
+
+
+# ---------------------------------------------------------------------------
+# Stage 4 Patter integration & fail-closed provenance invariants
+# ---------------------------------------------------------------------------
+
+
+def test_stage4_patter_wires_directly_into_unit_guide_via_canonical_patter_line():
+    import json
+    from instructamate import stage4_patter
+    from instructamate.stage3_retrieve import ParentHit
+    from instructamate.unit_guide import patter_block_from_generated
+
+    assert PatterLine is stage4_patter.PatterLine
+
+    class _FakeCompleter:
+        def complete(self, system: str, user: str) -> str:
+            del system, user
+            return json.dumps(
+                {
+                    "grounded": True,
+                    "lines": [
+                        {
+                            "text": "Formal handover: your aircraft — my aircraft.",
+                            "citations": [{"source": "trainer", "unit": "5", "page": 5}],
+                        }
+                    ],
+                }
+            )
+
+    def stage4_provider(
+        heading: str, chunks: Sequence[ChunkRecord]
+    ) -> PatterBlock | None:
+        if heading != "Hand-over/take-over Procedure":
+            return None
+        parent = chunks[0]
+        hit = ParentHit(
+            id=parent.id,
+            source=parent.source,
+            unit=parent.unit,
+            pages=tuple(parent.pages),
+            heading_path=tuple(parent.heading_path),
+            text=parent.text,
+            content_type=parent.content_type,
+        )
+        res = stage4_patter.generate_patter_from_parents(
+            heading, [hit], _FakeCompleter()
+        )
+        return patter_block_from_generated(res)
+
+    guide = build_unit_guide(TRAINER_UNIT5, patter_provider=stage4_provider)
+    handover = next(
+        ex
+        for ex in guide.flight_exercises.exercises
+        if ex.heading == "Hand-over/take-over Procedure"
+    )
+    assert handover.patter is not None
+    assert handover.patter.provenance == "generated"
+    assert handover.patter.heading == "Generated Patter"
+    assert handover.patter.citations == (Citation("trainer", "5", 5),)
+    assert GENERATED_PATTER_BADGE in render_unit_guide_html(guide)
+
+    ungrounded = stage4_patter.GeneratedPatterResult(
+        grounded=False,
+        provenance="generated",
+        disclaimer=stage4_patter.AI_PATTER_DISCLAIMER,
+        exercise="Hand-over",
+        lines=(),
+        citations=(),
+    )
+    assert patter_block_from_generated(ungrounded) is None
+
+
+def test_generated_patter_block_rejects_uncited_empty_or_bare_string_lines():
+    with pytest.raises(ValueError, match="at least one cited PatterLine"):
+        PatterBlock(provenance="generated")
+
+    with pytest.raises(TypeError, match="PatterLine"):
+        PatterBlock(provenance="generated", lines=("Uncited bare line",))  # type: ignore[arg-type]
+
+    with pytest.raises(ValueError, match="at least one citation"):
+        PatterBlock(
+            provenance="generated",
+            lines=(PatterLine(text="Invented VNE 200kt", citations=()),),
+        )
+
+
+def test_preamble_patter_and_multiple_reference_patter_chunks_are_preserved(tmp_path: Path):
+    md = """\
+---
+source: trainer
+unit: 99
+unit_name: Synthetic Patter Checks
+revision: "1.0"
+---
+
+# Unit 99 — Synthetic Patter Checks
+
+<!-- page: 99-1 -->
+
+## FLIGHT EXERCISES
+<!-- content_type: exercise -->
+
+General setup before individual manoeuvres.
+
+### Suggested Patter
+<!-- content_type: reference_patter -->
+
+- Preamble verbatim patter line.
+
+### Dual Demo
+<!-- content_type: exercise -->
+
+First and second demo under one heading.
+
+#### Suggested Patter
+<!-- content_type: reference_patter -->
+
+- First verbatim patter block.
+
+<!-- page: 99-2 -->
+
+#### Suggested Patter
+<!-- content_type: reference_patter -->
+
+- Second verbatim patter block.
+"""
+    md_file = tmp_path / "unit-99.md"
+    md_file.write_text(md, encoding="utf-8")
+
+    guide = build_unit_guide(md_file)
+    assert guide.flight_exercises is not None
+    assert guide.flight_exercises.preamble is not None
+    assert guide.flight_exercises.preamble.patter is not None
+    assert "Preamble verbatim patter line." in guide.flight_exercises.preamble.patter.text
+
+    html_out = render_unit_guide_html(guide)
+    md_out = render_unit_guide_markdown(guide)
+    assert "Preamble verbatim patter line." in html_out
+    assert "Preamble verbatim patter line." in md_out
+    assert "First verbatim patter block." in html_out
+    assert "Second verbatim patter block." in html_out
+    assert "First verbatim patter block." in md_out
+    assert "Second verbatim patter block." in md_out
+
+
+def test_pilot_reference_rejects_wrong_unit_or_source():
+    pilot_u1 = CORPUS_MD / "pilot" / "unit-01.md"
+    with pytest.raises(ValueError, match="does not match trainer unit"):
+        build_unit_guide(TRAINER_UNIT5, pilot_md_path=pilot_u1)
+    with pytest.raises(ValueError, match="source='pilot'"):
+        build_unit_guide(TRAINER_UNIT5, pilot_md_path=TRAINER_UNIT5)

@@ -22,6 +22,11 @@ from pathlib import Path
 from typing import Literal, Protocol, Sequence
 
 from instructamate.stage2_chunker import ChunkRecord, chunk_unit_markdown
+from instructamate.stage4_patter import (
+    AI_PATTER_DISCLAIMER,
+    GeneratedPatterResult,
+    PatterLine,
+)
 from instructamate.stage4_qa import Citation, page_from_token
 
 __all__ = [
@@ -40,6 +45,7 @@ __all__ = [
     "build_unit_guide",
     "format_citation",
     "format_citations",
+    "patter_block_from_generated",
     "render_unit_guide_html",
     "render_unit_guide_markdown",
 ]
@@ -47,13 +53,11 @@ __all__ = [
 REFERENCE_PATTER_BADGE = "GFA Reference Patter — Verbatim"
 GENERATED_PATTER_BADGE = "AI-Drafted Generated Patter — Instructor Review Required"
 NO_PATTER_NOTE = "No GFA Reference Patter in manual"
-DEFAULT_GENERATED_PATTER_DISCLAIMER = (
-    "AI-drafted patter grounded in the GFA manual — not authoritative GFA "
-    "Reference Patter. Instructor review and approval required before use."
-)
+DEFAULT_GENERATED_PATTER_DISCLAIMER = AI_PATTER_DISCLAIMER
 
 _NUMBERED_LINE = re.compile(r"^\d+\.\s+(?P<body>.+)$")
 _DASH_LINE = re.compile(r"^(?P<indent>\s*)-\s+(?P<body>.+)$")
+_NON_MANOEUVRE_HEADINGS = frozenset({"note", "notes"})
 
 
 def _dedupe_citations(citations: Sequence[Citation]) -> tuple[Citation, ...]:
@@ -106,46 +110,55 @@ def format_citations(citations: Sequence[Citation]) -> str:
 
 
 @dataclass(frozen=True)
-class PatterLine:
-    """One spoken line in a Generated Patter block with per-line citations."""
-
-    text: str
-    citations: tuple[Citation, ...] = ()
-
-    def __post_init__(self) -> None:
-        object.__setattr__(self, "citations", _dedupe_citations(self.citations))
-
-
-@dataclass(frozen=True)
 class PatterBlock:
-    """Patter attached to an exercise, strictly tagged with provenance (ADR 0001)."""
+    """Patter attached to an exercise, strictly tagged with provenance (ADR 0001).
+
+    For ``provenance == "generated"``, ADR 0001 requires claim-level grounding:
+    ``lines`` must be non-empty :class:`PatterLine` items, every line must carry
+    non-empty text and at least one :class:`Citation`, and bare string lines are
+    rejected.
+    """
 
     provenance: Literal["reference", "generated"]
     text: str = ""
     lines: tuple[PatterLine, ...] = ()
     citations: tuple[Citation, ...] = ()
     disclaimer: str | None = None
-    heading: str = "Suggested Patter"
+    heading: str = ""
 
     def __post_init__(self) -> None:
         if self.provenance not in ("reference", "generated"):
             raise ValueError(f"invalid patter provenance: {self.provenance!r}")
 
+        if not self.heading.strip():
+            default_heading = (
+                "Suggested Patter"
+                if self.provenance == "reference"
+                else "Generated Patter"
+            )
+            object.__setattr__(self, "heading", default_heading)
+
         normalized_lines: list[PatterLine] = []
         for item in self.lines:
             if isinstance(item, PatterLine):
-                normalized_lines.append(item)
-            elif isinstance(item, str):
-                normalized_lines.append(PatterLine(text=item))
+                normalized_lines.append(
+                    PatterLine(
+                        text=item.text,
+                        citations=_dedupe_citations(item.citations),
+                    )
+                )
             else:
-                raise TypeError(f"unsupported patter line item: {type(item).__name__}")
+                raise TypeError(
+                    f"patter lines must be PatterLine instances, got {type(item).__name__}"
+                )
         lines_tuple = tuple(normalized_lines)
         object.__setattr__(self, "lines", lines_tuple)
 
         all_citations = list(self.citations)
         for line in lines_tuple:
             all_citations.extend(line.citations)
-        object.__setattr__(self, "citations", _dedupe_citations(all_citations))
+        deduped_citations = _dedupe_citations(all_citations)
+        object.__setattr__(self, "citations", deduped_citations)
 
         if not self.text and lines_tuple:
             object.__setattr__(
@@ -153,10 +166,42 @@ class PatterBlock:
             )
 
         if self.provenance == "generated":
+            if not lines_tuple:
+                raise ValueError(
+                    "generated PatterBlock requires at least one cited PatterLine"
+                )
+            for idx, line in enumerate(lines_tuple):
+                if not line.text.strip():
+                    raise ValueError(
+                        f"generated PatterLine at index {idx} must have non-empty text"
+                    )
+                if not line.citations:
+                    raise ValueError(
+                        f"generated PatterLine at index {idx} must carry at least one citation"
+                    )
+            if not deduped_citations:
+                raise ValueError("generated PatterBlock must carry citations")
             if not self.disclaimer or not self.disclaimer.strip():
                 object.__setattr__(
                     self, "disclaimer", DEFAULT_GENERATED_PATTER_DISCLAIMER
                 )
+
+
+def patter_block_from_generated(
+    result: GeneratedPatterResult,
+) -> PatterBlock | None:
+    """Adapt a :class:`GeneratedPatterResult` into a validated :class:`PatterBlock`.
+
+    Returns ``None`` when ``result`` is ungrounded or empty (fail-closed).
+    """
+    if not result.grounded or not result.lines:
+        return None
+    return PatterBlock(
+        provenance="generated",
+        lines=result.lines,
+        citations=result.citations,
+        disclaimer=result.disclaimer,
+    )
 
 
 class PatterProvider(Protocol):
@@ -229,6 +274,8 @@ class FlightExercisesSection:
         collected: list[Citation] = []
         if self.preamble is not None:
             collected.extend(self.preamble.citations)
+            if self.preamble.patter is not None:
+                collected.extend(self.preamble.patter.citations)
         for ex in self.exercises:
             collected.extend(ex.citations)
             if ex.patter is not None:
@@ -296,12 +343,28 @@ def _make_reference_patter(record: ChunkRecord) -> PatterBlock:
     )
 
 
+def _make_reference_patter_group(records: Sequence[ChunkRecord]) -> PatterBlock:
+    if len(records) == 1:
+        return _make_reference_patter(records[0])
+    combined_text = "\n\n".join(record.text for record in records if record.text)
+    combined_citations: list[Citation] = []
+    for record in records:
+        combined_citations.extend(_citations_from_record(record))
+    heading = records[0].heading_path[-1] if records[0].heading_path else "Suggested Patter"
+    return PatterBlock(
+        provenance="reference",
+        text=combined_text,
+        citations=_dedupe_citations(combined_citations),
+        heading=heading,
+    )
+
+
 def _index_reference_patter(
     parents: Sequence[ChunkRecord],
-) -> tuple[dict[str, ChunkRecord], list[ChunkRecord]]:
-    """Map each enclosing parent ID to its child ``reference_patter`` parent record."""
+) -> tuple[dict[str, list[ChunkRecord]], list[ChunkRecord]]:
+    """Map each enclosing parent ID to all child ``reference_patter`` parent records."""
     non_patter_ids = {r.id for r in parents if r.content_type != "reference_patter"}
-    by_parent_id: dict[str, ChunkRecord] = {}
+    by_parent_id: dict[str, list[ChunkRecord]] = {}
     orphan_patter: list[ChunkRecord] = []
 
     for record in parents:
@@ -313,7 +376,7 @@ def _index_reference_patter(
                 if matched_parent is None or len(candidate_id) > len(matched_parent):
                     matched_parent = candidate_id
         if matched_parent is not None:
-            by_parent_id[matched_parent] = record
+            by_parent_id.setdefault(matched_parent, []).append(record)
         else:
             orphan_patter.append(record)
     return by_parent_id, orphan_patter
@@ -346,10 +409,26 @@ def _section_or_none(
     return GuideSection(key=key, title=title, role=role, entries=tuple(entries))
 
 
-def _build_pilot_reference(pilot_md_path: Path) -> GuideSection | None:
+def _build_pilot_reference(
+    pilot_md_path: Path,
+    *,
+    expected_unit: str,
+) -> GuideSection | None:
     pilot_text = pilot_md_path.read_text(encoding="utf-8")
     pilot_records = chunk_unit_markdown(pilot_text)
     pilot_parents = [r for r in pilot_records if r.kind == "parent"]
+    if not pilot_parents:
+        return None
+    pilot_first = pilot_parents[0]
+    if pilot_first.source != "pilot":
+        raise ValueError(
+            f"pilot_md_path must have source='pilot', got {pilot_first.source!r}: {pilot_md_path}"
+        )
+    if pilot_first.unit != expected_unit:
+        raise ValueError(
+            f"pilot_md_path unit {pilot_first.unit!r} does not match trainer unit "
+            f"{expected_unit!r}: {pilot_md_path}"
+        )
 
     selected = [
         _entry_from_parent(r)
@@ -407,14 +486,14 @@ def build_unit_guide(
         if ct == "reference_patter":
             continue
 
-        attached_ref_record = patter_by_parent.get(parent.id)
+        attached_ref_records = patter_by_parent.get(parent.id)
         attached_ref = (
-            _make_reference_patter(attached_ref_record)
-            if attached_ref_record is not None
+            _make_reference_patter_group(attached_ref_records)
+            if attached_ref_records
             else None
         )
 
-        if ct in ("aim", "admin"):
+        if ct in ("aim", "admin", "self_check"):
             aim_context_entries.append(_entry_from_parent(parent, patter=attached_ref))
         elif ct == "key_messages":
             key_message_entries.append(_entry_from_parent(parent, patter=attached_ref))
@@ -433,8 +512,9 @@ def build_unit_guide(
 
             heading = parent.heading_path[-1] if parent.heading_path else parent.id
             patter_block: PatterBlock | None = attached_ref
+            is_note_heading = heading.strip().rstrip(":").lower() in _NON_MANOEUVRE_HEADINGS
 
-            if patter_block is None and patter_provider is not None:
+            if patter_block is None and patter_provider is not None and not is_note_heading:
                 ex_chunks = tuple([parent, *children_by_parent.get(parent.id, [])])
                 provided = patter_provider(heading, ex_chunks)
                 if provided is not None:
@@ -455,6 +535,8 @@ def build_unit_guide(
                     patter=patter_block,
                 )
             )
+        else:
+            raise ValueError(f"unsupported content_type in unit guide: {ct!r}")
 
     # Preserve any orphan reference_patter (e.g. under a container exercise heading
     # with no direct body text of its own) so verbatim GFA patter is never dropped.
@@ -485,7 +567,9 @@ def build_unit_guide(
 
     pilot_section: GuideSection | None = None
     if pilot_md_path is not None:
-        pilot_section = _build_pilot_reference(Path(pilot_md_path))
+        pilot_section = _build_pilot_reference(
+            Path(pilot_md_path), expected_unit=first.unit
+        )
 
     return UnitGuide(
         source=first.source,
@@ -1015,6 +1099,8 @@ def _render_exercises_html(section: FlightExercisesSection) -> str:
         parts.append(
             f'<div class="body-content">{_render_body_html(section.preamble.text)}</div>'
         )
+        if section.preamble.patter is not None:
+            parts.append(_render_patter_html(section.preamble.patter))
         parts.append("</div>")
 
     for exercise in section.exercises:
@@ -1036,6 +1122,13 @@ def _render_exercises_html(section: FlightExercisesSection) -> str:
 
 def _guide_has_generated_patter(guide: UnitGuide) -> bool:
     if guide.flight_exercises is not None:
+        preamble = guide.flight_exercises.preamble
+        if (
+            preamble is not None
+            and preamble.patter is not None
+            and preamble.patter.provenance == "generated"
+        ):
+            return True
         if any(
             ex.patter is not None and ex.patter.provenance == "generated"
             for ex in guide.flight_exercises.exercises
@@ -1138,7 +1231,10 @@ def _render_patter_markdown(patter: PatterBlock | None) -> list[str]:
     if cite:
         header = f"{header} — {cite}"
     disclaimer = patter.disclaimer or DEFAULT_GENERATED_PATTER_DISCLAIMER
-    lines = [header, "", f"> *Disclaimer: {disclaimer}*", ""]
+    disclaimer_lines = disclaimer.splitlines() or [disclaimer]
+    quoted_disclaimer = [f"> *Disclaimer: {disclaimer_lines[0]}*"]
+    quoted_disclaimer.extend(f"> *{extra}*" for extra in disclaimer_lines[1:])
+    lines = [header, "", *quoted_disclaimer, ""]
     if patter.lines:
         for line in patter.lines:
             line_cite = format_citations(line.citations)
@@ -1180,6 +1276,9 @@ def _render_exercises_markdown(section: FlightExercisesSection) -> list[str]:
         if cite:
             header = f"{header} {cite}"
         lines.extend([header, "", section.preamble.text, ""])
+        if section.preamble.patter is not None:
+            lines.extend(_render_patter_markdown(section.preamble.patter))
+            lines.append("")
 
     for exercise in section.exercises:
         cite = format_citations(exercise.citations)

@@ -39,12 +39,14 @@ automated refusal metric can detect it. Post-generation verification checks that
 malformed JSON, or unsupported citations). **Still open (if needed beyond PoC):** explicit
 retrieval-score refusal threshold and claim-level (vs chunk-level) citation verification.
 
-### 4. Generated Patter + claim-grounding check (stage 4) — ✅ built (see ADR 0001)
-**Built (`src/instructamate/stage4_patter.py`, `src/instructamate/unit_guide.py`):** Option B
-grounding over `GROUNDING_CONTENT_TYPES` (`GUIDE_SOURCES`), `reference_patter` kept strictly as
-style-only exemplars (never accepted as factual citation backing), fail-closed per-line citation
-verification, `provenance="generated"` + AI disclaimer, and visually distinct HTML/Markdown
-rendering in the static Unit Guide. **Still open:** live SME review of generated Unit 5 guide.
+### 4. Generated Patter + claim-grounding check (stage 4) — ✅ core built (see ADR 0001)
+**Built (`src/instructamate/stage4_patter.py`, `src/instructamate/unit_guide.py`):** query-time
+filtering to `GROUNDING_CONTENT_TYPES` (`GUIDE_SOURCES`) so `reference_patter` never crowds out
+grounding slots or self-leaks, explicit style-only exemplar support (source/page stripped from
+prompt), fail-closed per-line citation verification, `provenance="generated"` + AI disclaimer,
+`patter_block_from_generated` adapter, and visually distinct HTML/Markdown rendering in the static
+Unit Guide. **Still open:** CLI flag to invoke live Generated Patter during `scripts/build_unit_guide.py`,
+claim-level entailment check beyond page-level citation validation, and live SME review of the Unit 5 guide.
 
 ### 5. Eval harness internals + GPC unit-tests finalization — ✅ built (#39, #40; SME run still open)
 **Built (`src/instructamate/stage5_eval.py`, `scripts/run_eval_ablation.py`):** fast-loop harness

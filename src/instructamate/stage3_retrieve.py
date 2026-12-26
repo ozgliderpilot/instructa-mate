@@ -142,6 +142,7 @@ def retrieve_parents(
     fusion: Literal["vector", "hybrid"] = "vector",
     reranker: ParentReranker | None = None,
     sources: Sequence[str] | None = None,
+    content_types: Sequence[str] | None = None,
 ) -> list[ParentHit]:
     """Search primary children, expand/dedupe parents, optionally rerank, top ``p``.
 
@@ -158,14 +159,20 @@ def retrieve_parents(
     ``sources`` is a query-time filter on chunk ``source`` (already a vector-index
     filter field). ``None`` searches the whole corpus. Lesson planning passes
     :data:`GUIDE_SOURCES`; Q&A leaves this unset so ``other`` is included.
+
+    ``content_types`` optionally overrides the default primary ``content_type``
+    filter (e.g. excluding ``reference_patter`` during Generated Patter grounding).
     """
     source_filter = _normalize_sources(sources)
+    content_type_filter = _normalize_content_types(content_types)
     query_vector = embedder.embed_query(query)
     if fusion == "hybrid":
-        pipeline = _hybrid_child_pipeline(query, query_vector, n, source_filter)
+        pipeline = _hybrid_child_pipeline(
+            query, query_vector, n, source_filter, content_type_filter
+        )
     else:
         pipeline = [
-            _vector_search_stage(query_vector, n, source_filter),
+            _vector_search_stage(query_vector, n, source_filter, content_type_filter),
             _CHILD_HIT_PROJECT,
         ]
 
@@ -215,13 +222,16 @@ def _hybrid_child_pipeline(
     query_vector: list[float],
     n: int,
     sources: list[str] | None,
+    content_types: list[str],
 ) -> list[dict[str, Any]]:
     return [
         {
             "$rankFusion": {
                 "input": {
                     "pipelines": {
-                        "vector": [_vector_search_stage(query_vector, n, sources)],
+                        "vector": [
+                            _vector_search_stage(query_vector, n, sources, content_types)
+                        ],
                         "fullText": [
                             {
                                 "$search": {
@@ -235,7 +245,7 @@ def _hybrid_child_pipeline(
                                                 }
                                             }
                                         ],
-                                        "filter": _search_filters(sources),
+                                        "filter": _search_filters(sources, content_types),
                                     },
                                 }
                             },
@@ -254,6 +264,7 @@ def _vector_search_stage(
     query_vector: list[float],
     n: int,
     sources: list[str] | None,
+    content_types: list[str],
 ) -> dict[str, Any]:
     return {
         "$vectorSearch": {
@@ -262,7 +273,7 @@ def _vector_search_stage(
             "queryVector": query_vector,
             "numCandidates": max(n * 10, 50),
             "limit": n,
-            "filter": _vector_filter(sources),
+            "filter": _vector_filter(sources, content_types),
         }
     }
 
@@ -276,20 +287,35 @@ def _normalize_sources(sources: Sequence[str] | None) -> list[str] | None:
     return normalized
 
 
-def _vector_filter(sources: list[str] | None) -> dict[str, Any]:
+def _normalize_content_types(content_types: Sequence[str] | None) -> list[str]:
+    if content_types is None:
+        return _PRIMARY_CONTENT_TYPE_FILTER
+    normalized = sorted({name.strip() for name in content_types if name.strip()})
+    if not normalized:
+        raise ValueError("content_types must be a non-empty sequence of role names")
+    return normalized
+
+
+def _vector_filter(
+    sources: list[str] | None,
+    content_types: list[str],
+) -> dict[str, Any]:
     filt: dict[str, Any] = {
         "kind": {"$eq": "child"},
-        "content_type": {"$in": _PRIMARY_CONTENT_TYPE_FILTER},
+        "content_type": {"$in": content_types},
     }
     if sources is not None:
         filt["source"] = {"$in": sources}
     return filt
 
 
-def _search_filters(sources: list[str] | None) -> list[dict[str, Any]]:
+def _search_filters(
+    sources: list[str] | None,
+    content_types: list[str],
+) -> list[dict[str, Any]]:
     filters: list[dict[str, Any]] = [
         {"equals": {"path": "kind", "value": "child"}},
-        {"in": {"path": "content_type", "value": _PRIMARY_CONTENT_TYPE_FILTER}},
+        {"in": {"path": "content_type", "value": content_types}},
     ]
     if sources is not None:
         filters.append({"in": {"path": "source", "value": sources}})
