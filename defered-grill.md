@@ -31,19 +31,31 @@ Stable chunk IDs + content hashes; Sync Plan reconciles against the index. Built
 Build incrementally and measure the ablation curve. Open work is **implementation + eval**, not
 design. Depends on eval harness (#5) existing to score each ablation step.
 
-### 3. Grounded generation + citation verification (Q&A path, stage 3)
-Refuse-or-cite contract. **Must emit a structured refusal signal** (e.g. `grounded:false` / canonical
-refusal string) so the automated refusal metric can detect it. Post-generation step verifies every
-citation maps to a retrieved chunk before display. **Open:** prompt/grounding strategy, refusal
-threshold, citation-verification mechanics.
+### 3. Grounded generation + citation verification (Q&A path, stage 4) — ✅ built (#38)
+Refuse-or-cite contract implemented in `src/instructamate/stage4_qa.py`. Emits a structured refusal
+signal (`grounded: false` + canonical refusal string `"not covered in the guides I have"`) so the
+automated refusal metric can detect it. Post-generation verification checks that every emitted
+`(source, unit, page)` citation maps to a retrieved parent chunk (refusing on empty parents,
+malformed JSON, or unsupported citations). **Still open (if needed beyond PoC):** explicit
+retrieval-score refusal threshold and claim-level (vs chunk-level) citation verification.
 
-### 4. Generated Patter + claim-grounding check (stage 4) — see ADR 0001
-**Open:** retrieval scope for grounding (exercise + related units, filtered by content_type
-`{exercise,briefing,theory,key_messages,common_problems,airmanship}`); using `reference_patter` as
-*style* exemplars; the claim-grounding/faithfulness check (no claim without a supporting chunk);
-provenance-aware rendering (Reference vs Generated never confusable). Feeds the aspect-#2 Unit Guide.
+### 4. Generated Patter + claim-grounding check (stage 4) — ✅ core built (see ADR 0001)
+**Built (`src/instructamate/stage4_patter.py`, `src/instructamate/unit_guide.py`):** query-time
+filtering to `GROUNDING_CONTENT_TYPES` (`GUIDE_SOURCES`) so `reference_patter` never crowds out
+grounding slots or self-leaks, explicit style-only exemplar support (source/page stripped from
+prompt), fail-closed per-line citation verification, `provenance="generated"` + AI disclaimer,
+`patter_block_from_generated` adapter, and visually distinct HTML/Markdown rendering in the static
+Unit Guide. **Still open:** CLI flag to invoke live Generated Patter during `scripts/build_unit_guide.py`,
+claim-level entailment check beyond page-level citation validation, and live SME review of the Unit 5 guide.
 
-### 5. Eval harness internals + GPC unit-tests finalization
+### 5. Eval harness internals + GPC unit-tests finalization — ✅ built (#39, #40; SME run still open)
+**Built (`src/instructamate/stage5_eval.py`, `scripts/run_eval_ablation.py`):** fast-loop harness
+over `evals/golden_set.json` and `evals/gpc_unit_tests_unit*.json` (`--dataset {golden,gpc}`),
+`--sources {all,guides}` filtering, automated `recall@k` + refusal detection, LLM-as-judge
+citation faithfulness / groundedness / answer correctness, Stage 3 ablation curve (vector-only →
++`$rankFusion` → +parent rerank), optional Langfuse tracing, and deterministic stratified SME
+spot-check worksheet export (`sample_for_sme_review` / `--sme-sample-out`). **Still open:**
+executing the live SME calibration pass (~15–20% of judge verdicts).
 **Locked:** two-tier eval — fast loop (`recall@k`, `refusal` automated; `citation faithfulness`,
 `groundedness` via LLM-as-judge) + SME milestone (rate `answer correctness`, spot-check ~15–20% of
 judge verdicts to calibrate). Langfuse for tracing the curve.
@@ -78,11 +90,12 @@ product emits a separate signal or message. **Correction dropped** for PoC (no g
 (Verified PRESENT, so rejected as probes: crosswind, winch, cable break, spin recovery, thermal,
 airspace, aerobatics, parachute, ballast, stall speed, VHF, GPS.)
 
-### 6. Aspect-#2 eval
-**Held-out-patter eval:** hide real `reference_patter` for an exercise, generate from the rest of its
-grounded content, score generated-vs-real (semantic similarity + SME). **SME rubric:** make "not bad"
-concrete (e.g. "would brief a student with minor edits" vs "wrong/dangerous"). **Open:** rubric
-dimensions (coverage, ordering/pedagogy, style match, factual grounding), scoring scale.
+### 6. Aspect-#2 eval — ✅ seam built (live SME calibration still open)
+**Built (`src/instructamate/stage4_patter.py`):** `extract_held_out_cases` holds out real
+`reference_patter` for each sub-exercise (stripping all `reference_patter` chunks from grounding
+parents), and `judge_held_out_patter` scores generated-vs-real on a 1–5 rubric across
+`coverage`, `pedagogy_order`, `style_match`, and `factual_grounding` (failing closed on ungrounded
+output or malformed JSON). **Still open:** live SME calibration run against held-out exercises.
 
 ### 7. Atlas setup specifics — ✅ settled for ingest (#34)
 Cluster: **Atlas Flex** in **ap-southeast-2 (Sydney)** (MongoDB ≥8.0; required for `$rankFusion`).

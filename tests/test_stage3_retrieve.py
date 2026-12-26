@@ -410,3 +410,35 @@ def test_retrieve_parents_rejects_empty_sources():
             FakeQueryEmbedder(),
             sources=(),
         )
+
+
+def test_retrieve_parents_filters_content_types_on_vector_and_hybrid():
+    collection = RetrievingFakeCollection(child_hits=[], parents={})
+    roles = ("exercise", "briefing")
+
+    retrieve_parents(
+        "elevator demo",
+        collection,
+        FakeQueryEmbedder(),
+        fusion="vector",
+        content_types=roles,
+    )
+    vec_filter = collection.last_pipeline[0]["$vectorSearch"]["filter"]
+    assert vec_filter["content_type"] == {"$in": ["briefing", "exercise"]}
+
+    retrieve_parents(
+        "elevator demo",
+        collection,
+        FakeQueryEmbedder(),
+        fusion="hybrid",
+        content_types=roles,
+    )
+    pipelines = collection.last_pipeline[0]["$rankFusion"]["input"]["pipelines"]
+    assert pipelines["vector"][0]["$vectorSearch"]["filter"]["content_type"] == {
+        "$in": ["briefing", "exercise"]
+    }
+    ft_filters = pipelines["fullText"][0]["$search"]["compound"]["filter"]
+    assert {"in": {"path": "content_type", "value": ["briefing", "exercise"]}} in ft_filters
+
+    with pytest.raises(ValueError, match="content_types"):
+        retrieve_parents("q", collection, FakeQueryEmbedder(), content_types=())
