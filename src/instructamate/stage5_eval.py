@@ -5,16 +5,21 @@ Public seams:
 - :func:`recall_at_k` — retrieval hit against golden citations
 - :func:`score_refusal` — automated structured-refusal metric
 - :func:`load_golden_set` — load/normalize ``evals/golden_set.json``
+- :func:`load_gpc_unit_tests` — load/normalize ``evals/gpc_unit_tests_*.json``
 - :func:`retrieve_for_step` — Stage 3 ablation step → parents
 - :func:`judge_citation_faithfulness` / :func:`judge_groundedness` — LLM-as-judge
 - :func:`judge_answer_correctness` — LLM-as-judge vs golden ``expected_answer``
 - :func:`run_ablation_curve` — vector → hybrid → hybrid+rerank metrics
+- :func:`sample_for_sme_review` — deterministic stratified SME spot-check sampler
+- :func:`render_sme_worksheet_markdown` — Markdown calibration sheet for SMEs
 - :class:`ItemEvalResult` / ``on_item`` — per-item progress callback
 - :class:`EvalTracer` / :class:`NullTracer` / :class:`LangfuseTracer` — curve traces
 """
 from __future__ import annotations
 
 import json
+import random
+from collections import defaultdict
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -55,9 +60,12 @@ __all__ = [
     "judge_citation_faithfulness",
     "judge_groundedness",
     "load_golden_set",
+    "load_gpc_unit_tests",
     "recall_at_k",
+    "render_sme_worksheet_markdown",
     "retrieve_for_step",
     "run_ablation_curve",
+    "sample_for_sme_review",
     "score_refusal",
 ]
 
@@ -306,6 +314,27 @@ def load_golden_set(path: Path | None = None) -> list[EvalItem]:
     return [_parse_eval_item(item) for item in raw_items]
 
 
+def load_gpc_unit_tests(evals_dir: Path | str | None = None) -> list[EvalItem]:
+    """Load all ``gpc_unit_tests_*.json`` fixtures in deterministic sorted order.
+
+    Defaults to the directory containing :data:`DEFAULT_GOLDEN_SET`. Normalizes
+    items into :class:`EvalItem` using the same citation normalization logic as
+    :func:`load_golden_set`.
+    """
+    directory = DEFAULT_GOLDEN_SET.parent if evals_dir is None else Path(evals_dir)
+    if not directory.is_dir():
+        raise FileNotFoundError(f"evals directory not found: {directory}")
+    files = sorted(directory.glob("gpc_unit_tests_*.json"), key=lambda p: p.name)
+    items: list[EvalItem] = []
+    for file_path in files:
+        payload = json.loads(file_path.read_text(encoding="utf-8"))
+        raw_items = payload.get("items")
+        if not isinstance(raw_items, list):
+            raise ValueError(f"GPC unit test file missing items list: {file_path}")
+        items.extend(_parse_eval_item(item) for item in raw_items)
+    return items
+
+
 def retrieve_for_step(
     step: AblationStep,
     query: str,
@@ -411,6 +440,7 @@ def run_ablation_curve(
     k: int = DEFAULT_P,
     n: int = DEFAULT_N,
     p: int = DEFAULT_P,
+    sources: Sequence[str] | None = None,
     tracer: EvalTracer | None = None,
     on_item: Callable[[ItemEvalResult], None] | None = None,
 ) -> list[AblationPoint]:
@@ -419,13 +449,20 @@ def run_ablation_curve(
     ``recall_at_k`` averages over items with non-empty gold citations.
     ``refusal_accuracy`` averages over all items when ``completer`` is set.
     Faithfulness / groundedness / correctness average over grounded answers
-    when ``judge`` is set. ``on_item`` receives each item as it finishes.
+    when ``judge`` is set. ``sources`` is forwarded to :func:`retrieve_for_step`
+    (``None`` = whole corpus). ``on_item`` receives each item as it finishes.
     Traces land on ``tracer`` when provided.
     """
     active = tracer if tracer is not None else NullTracer()
     active.start_run(
         "ablation_curve",
-        {"k": k, "n": n, "p": p, "items": len(items)},
+        {
+            "k": k,
+            "n": n,
+            "p": p,
+            "items": len(items),
+            "sources": list(sources) if sources is not None else None,
+        },
     )
     try:
         return [
@@ -440,6 +477,7 @@ def run_ablation_curve(
                 k=k,
                 n=n,
                 p=p,
+                sources=sources,
                 tracer=active,
                 on_item=on_item,
             )
@@ -461,6 +499,7 @@ def _score_step(
     k: int,
     n: int,
     p: int,
+    sources: Sequence[str] | None,
     tracer: EvalTracer,
     on_item: Callable[[ItemEvalResult], None] | None,
 ) -> AblationPoint:
@@ -480,6 +519,7 @@ def _score_step(
             reranker=reranker,
             n=n,
             p=p,
+            sources=sources,
         )
         recall: float | None = None
         if item.citations:
@@ -561,6 +601,173 @@ def _score_step(
         groundedness=_mean_or_none(grounded_hits, enabled=judge is not None),
         correctness=_mean_or_none(correct_hits, enabled=judge is not None),
     )
+
+
+def sample_for_sme_review(
+    rows: Sequence[ItemEvalResult],
+    *,
+    fraction: float = 0.2,
+    seed: int = 42,
+    step: AblationStep | None = "hybrid_rerank",
+) -> list[ItemEvalResult]:
+    """Deterministically sample evaluated items for SME judge calibration.
+
+    Filters ``rows`` to ``step`` when specified (or uses all rows when
+    ``step is None``). Selects ``max(1, round(len(pool) * fraction))`` items
+    (capped at ``len(pool)``, or ``[]`` when the pool is empty), prioritizing
+    items where any automated or judge metric failed up to half the budget,
+    then filling remaining slots stratified across ``(category, expected_behavior)``.
+    """
+    if not (0.0 < fraction <= 1.0):
+        raise ValueError(f"fraction must be in (0.0, 1.0], got {fraction!r}")
+
+    pool = [row for row in rows if step is None or row.step == step]
+    if not pool:
+        return []
+
+    budget = min(len(pool), max(1, round(len(pool) * fraction)))
+    rng = random.Random(seed)
+
+    indexed_pool = list(enumerate(pool))
+    failures = [pair for pair in indexed_pool if _has_eval_failure(pair[1])]
+    passing = [pair for pair in indexed_pool if not _has_eval_failure(pair[1])]
+
+    failure_cap = 1 if budget == 1 else budget // 2
+    selected_failures = _stratified_pick(failures, min(len(failures), failure_cap), rng)
+    chosen_indices = {idx for idx, _ in selected_failures}
+
+    remaining = budget - len(selected_failures)
+    selected_passing = _stratified_pick(passing, min(len(passing), remaining), rng)
+    chosen_indices.update(idx for idx, _ in selected_passing)
+
+    still_needed = budget - len(chosen_indices)
+    if still_needed > 0:
+        leftover_failures = [pair for pair in failures if pair[0] not in chosen_indices]
+        extra = _stratified_pick(leftover_failures, still_needed, rng)
+        chosen_indices.update(idx for idx, _ in extra)
+
+    selected = [pool[idx] for idx in sorted(chosen_indices)]
+    selected.sort(key=lambda r: (not _has_eval_failure(r), r.step, r.index, r.item.id))
+    return selected
+
+
+def render_sme_worksheet_markdown(rows: Sequence[ItemEvalResult]) -> str:
+    """Render a Markdown calibration worksheet for club SME spot-checking."""
+    lines: list[str] = ["# SME Calibration Worksheet", ""]
+    if not rows:
+        lines.append("_No items sampled for review._")
+        return "\n".join(lines) + "\n"
+
+    failed_count = sum(1 for row in rows if _has_eval_failure(row))
+    passing_count = len(rows) - failed_count
+    lines.append(
+        f"- **Sampled items:** {len(rows)} "
+        f"({failed_count} with automated/judge failures, {passing_count} passing)"
+    )
+    lines.append("")
+
+    for position, row in enumerate(rows, start=1):
+        gold_cites = _format_citations(row.item.citations)
+        if row.result is None:
+            candidate_answer = "(no Q&A)"
+            cited_locations = "(none)"
+        else:
+            candidate_answer = row.result.answer.strip() or "(empty)"
+            cited_locations = _format_citations(row.result.citations)
+
+        verdicts = ", ".join(
+            [
+                f"recall={_format_verdict(row.recall)}",
+                f"refusal_ok={_format_verdict(row.refusal_ok)}",
+                f"faithful={_format_verdict(row.faithful)}",
+                f"grounded={_format_verdict(row.grounded)}",
+                f"correct={_format_verdict(row.correct)}",
+            ]
+        )
+
+        lines.extend(
+            [
+                f"## {position}. `{row.item.id}` (`{row.step}`)",
+                "",
+                (
+                    f"- **Category:** `{row.item.category}` | "
+                    f"**Expected behavior:** `{row.item.expected_behavior}` | "
+                    f"**Difficulty:** `{row.item.difficulty}`"
+                ),
+                f"- **Question:** {row.item.question}",
+                f"- **Expected answer:** {row.item.expected_answer or '(none)'}",
+                f"- **Gold citations:** {gold_cites}",
+                f"- **Candidate answer:** {candidate_answer}",
+                f"- **Cited locations:** {cited_locations}",
+                f"- **Verdicts:** {verdicts}",
+                "",
+                "- [ ] Agree with judge",
+                "- [ ] Disagree — note:",
+                "",
+            ]
+        )
+
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def _has_eval_failure(row: ItemEvalResult) -> bool:
+    return (
+        (row.recall is not None and row.recall == 0.0)
+        or row.refusal_ok is False
+        or row.faithful is False
+        or row.grounded is False
+        or row.correct is False
+    )
+
+
+def _stratified_pick(
+    candidates: Sequence[tuple[int, ItemEvalResult]],
+    count: int,
+    rng: random.Random,
+) -> list[tuple[int, ItemEvalResult]]:
+    if count <= 0 or not candidates:
+        return []
+    if count >= len(candidates):
+        return list(candidates)
+
+    buckets: dict[tuple[str, str], list[tuple[int, ItemEvalResult]]] = defaultdict(list)
+    for pair in candidates:
+        item = pair[1].item
+        buckets[(item.category, item.expected_behavior)].append(pair)
+
+    strata_keys = sorted(buckets.keys())
+    rng.shuffle(strata_keys)
+    for key in strata_keys:
+        rng.shuffle(buckets[key])
+
+    picked: list[tuple[int, ItemEvalResult]] = []
+    while len(picked) < count:
+        progressed = False
+        for key in strata_keys:
+            bucket = buckets[key]
+            if not bucket:
+                continue
+            picked.append(bucket.pop())
+            progressed = True
+            if len(picked) == count:
+                break
+        if not progressed:
+            break
+    return picked
+
+
+def _format_citations(citations: Sequence[Citation]) -> str:
+    if not citations:
+        return "(none)"
+    return ", ".join(f"`{c.source}:{c.unit}:p{c.page}`" for c in citations)
+
+
+def _format_verdict(value: bool | float | None) -> str:
+    if value is None:
+        return "n/a"
+    if isinstance(value, bool):
+        return "PASS" if value else "FAIL"
+    return f"{value:.2f}"
 
 
 def _mean(values: Sequence[float]) -> float:
@@ -647,23 +854,28 @@ def _parse_json_object(raw: str) -> dict[str, Any] | None:
 
 def _parse_eval_item(raw: Any) -> EvalItem:
     if not isinstance(raw, dict):
-        raise ValueError("golden item must be an object")
+        raise ValueError("eval item must be an object")
+    if "id" not in raw or "question" not in raw:
+        raise ValueError("eval item requires 'id' and 'question'")
     citations_raw = raw.get("citations")
+    if citations_raw is None:
+        citations_raw = []
     if not isinstance(citations_raw, list):
         raise ValueError(f"item {raw.get('id')!r} citations must be a list")
     citations = tuple(_parse_citation(c) for c in citations_raw)
     terms = raw.get("verified_absent_terms") or []
     if not isinstance(terms, list):
         raise ValueError(f"item {raw.get('id')!r} verified_absent_terms must be a list")
+    expected_answer_raw = raw.get("expected_answer")
     return EvalItem(
         id=str(raw["id"]),
         question=str(raw["question"]),
-        expected_behavior=str(raw["expected_behavior"]),
-        expected_answer=str(raw["expected_answer"]),
+        expected_behavior=str(raw.get("expected_behavior") or "answer"),
+        expected_answer="" if expected_answer_raw is None else str(expected_answer_raw),
         citations=citations,
-        category=str(raw["category"]),
-        content_type=str(raw["content_type"]),
-        difficulty=str(raw["difficulty"]),
+        category=str(raw.get("category") or "general"),
+        content_type=str(raw.get("content_type") or "general"),
+        difficulty=str(raw.get("difficulty") or "unknown"),
         verified_absent_terms=tuple(str(t) for t in terms),
     )
 

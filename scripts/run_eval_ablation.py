@@ -1,4 +1,4 @@
-"""Run Stage 3 ablation curve on the golden set (#40).
+"""Run Stage 3 ablation curve on the golden set or GPC unit tests (#40).
 
 Scores recall@k, automated refusal, and (optional) LLM-as-judge citation
 faithfulness / groundedness / answer correctness for vector → hybrid →
@@ -15,12 +15,13 @@ import json
 import os
 import sys
 from pathlib import Path
+from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
 from instructamate.stage3_ingest import VoyageEmbedder, chunks_collection
-from instructamate.stage3_retrieve import VoyageReranker
+from instructamate.stage3_retrieve import GUIDE_SOURCES, VoyageReranker
 from instructamate.stage4_qa import AnthropicCompleter
 from instructamate.stage5_eval import (
     CompleterJudge,
@@ -28,7 +29,10 @@ from instructamate.stage5_eval import (
     LangfuseTracer,
     NullTracer,
     load_golden_set,
+    load_gpc_unit_tests,
+    render_sme_worksheet_markdown,
     run_ablation_curve,
+    sample_for_sme_review,
 )
 
 
@@ -80,13 +84,64 @@ def _print_item(row: ItemEvalResult) -> None:
     )
 
 
+def _serialize_item_result(row: ItemEvalResult) -> dict[str, Any]:
+    return {
+        "step": row.step,
+        "index": row.index,
+        "total": row.total,
+        "item": {
+            "id": row.item.id,
+            "question": row.item.question,
+            "expected_behavior": row.item.expected_behavior,
+            "expected_answer": row.item.expected_answer,
+            "citations": [
+                {"source": c.source, "unit": c.unit, "page": c.page}
+                for c in row.item.citations
+            ],
+            "category": row.item.category,
+            "content_type": row.item.content_type,
+            "difficulty": row.item.difficulty,
+            "verified_absent_terms": list(row.item.verified_absent_terms),
+        },
+        "result": (
+            None
+            if row.result is None
+            else {
+                "grounded": row.result.grounded,
+                "answer": row.result.answer,
+                "citations": [
+                    {"source": c.source, "unit": c.unit, "page": c.page}
+                    for c in row.result.citations
+                ],
+            }
+        ),
+        "recall": row.recall,
+        "refusal_ok": row.refusal_ok,
+        "faithful": row.faithful,
+        "grounded": row.grounded,
+        "correct": row.correct,
+    }
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--dataset",
+        choices=("golden", "gpc"),
+        default="golden",
+        help="Evaluation dataset: golden set or GPC club unit tests (default: golden)",
+    )
+    parser.add_argument(
+        "--sources",
+        choices=("all", "guides"),
+        default="all",
+        help="Retrieval source filter: whole corpus (all) or Pilot+Trainer only (guides)",
+    )
     parser.add_argument(
         "--limit",
         type=int,
         default=0,
-        help="Evaluate only the first N golden items (0 = all)",
+        help="Evaluate only the first N items (0 = all)",
     )
     parser.add_argument(
         "--k",
@@ -108,7 +163,25 @@ def main() -> int:
         "--out",
         type=Path,
         default=None,
-        help="Write JSON report to this path",
+        help="Write JSON summary report to this path",
+    )
+    parser.add_argument(
+        "--details-out",
+        type=Path,
+        default=None,
+        help="Write per-item evaluation results JSON to this path",
+    )
+    parser.add_argument(
+        "--sme-sample-out",
+        type=Path,
+        default=None,
+        help="Write Markdown SME calibration worksheet to this path",
+    )
+    parser.add_argument(
+        "--sme-fraction",
+        type=float,
+        default=0.2,
+        help="Fraction of items to sample for SME review (default: 0.2)",
     )
     args = parser.parse_args()
     _load_dotenv()
@@ -117,9 +190,11 @@ def main() -> int:
         print("MONGODB_URI and VOYAGE_API_KEY are required", file=sys.stderr)
         return 2
 
-    items = load_golden_set()
+    items = load_gpc_unit_tests() if args.dataset == "gpc" else load_golden_set()
     if args.limit and args.limit > 0:
         items = items[: args.limit]
+
+    sources = GUIDE_SOURCES if args.sources == "guides" else None
 
     completer = None
     judge = None
@@ -139,10 +214,17 @@ def main() -> int:
 
     print(
         f"Running ablation on {len(items)} items "
-        f"(qa={'off' if args.no_qa else 'on'}, "
+        f"(dataset={args.dataset}, sources={args.sources}, "
+        f"qa={'off' if args.no_qa else 'on'}, "
         f"judge={'off' if args.no_judge or args.no_qa else 'on'})",
         flush=True,
     )
+
+    item_rows: list[ItemEvalResult] = []
+
+    def _on_item(row: ItemEvalResult) -> None:
+        item_rows.append(row)
+        _print_item(row)
 
     collection = chunks_collection(os.environ["MONGODB_URI"])
     points = run_ablation_curve(
@@ -153,11 +235,14 @@ def main() -> int:
         judge=judge,
         reranker=VoyageReranker(),
         k=args.k,
+        sources=sources,
         tracer=tracer,
-        on_item=_print_item,
+        on_item=_on_item,
     )
 
     report = {
+        "dataset": args.dataset,
+        "sources": list(sources) if sources is not None else "all",
         "items": len(items),
         "k": args.k,
         "points": [
@@ -176,7 +261,25 @@ def main() -> int:
     print("\n=== summary ===", flush=True)
     print(text, flush=True)
     if args.out is not None:
+        args.out.parent.mkdir(parents=True, exist_ok=True)
         args.out.write_text(text + "\n", encoding="utf-8")
+    if args.details_out is not None:
+        details_payload = {
+            "dataset": args.dataset,
+            "sources": list(sources) if sources is not None else "all",
+            "k": args.k,
+            "rows": [_serialize_item_result(row) for row in item_rows],
+        }
+        args.details_out.parent.mkdir(parents=True, exist_ok=True)
+        args.details_out.write_text(
+            json.dumps(details_payload, indent=2) + "\n",
+            encoding="utf-8",
+        )
+    if args.sme_sample_out is not None:
+        sampled = sample_for_sme_review(item_rows, fraction=args.sme_fraction)
+        worksheet = render_sme_worksheet_markdown(sampled)
+        args.sme_sample_out.parent.mkdir(parents=True, exist_ok=True)
+        args.sme_sample_out.write_text(worksheet, encoding="utf-8")
     return 0
 
 
